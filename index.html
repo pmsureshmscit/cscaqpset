@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Tamil:wght@400;500;600;700&family=Noto+Serif+Tamil:wght@400;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <!-- client-side HTML → Word (.docx) converter, used by the "Download as Word" button -->
-<script src="https://cdn.jsdelivr.net/npm/html-docx-js/dist/html-docx.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <style>
 :root{
   --ink:#1c2230;
@@ -1889,43 +1889,154 @@ document.getElementById('btn-twin-medium').addEventListener('click', ()=>{
 document.getElementById('btn-print').addEventListener('click', ()=>{
   window.print();
 });
-document.getElementById('btn-download-word').addEventListener('click', ()=>{
+document.getElementById('btn-download-word').addEventListener('click', async ()=>{
   const sheet = document.getElementById('paper-sheet');
   if(!sheet || !sheet.innerHTML.trim()){ alert('Please generate or view a question paper first.'); return; }
-  if(typeof htmlDocx === 'undefined'){
+  if(typeof JSZip === 'undefined'){
     alert('Word export library failed to load. Please check your internet connection and try again.');
     return;
   }
   const titleText = (document.querySelector('#screen-paper .toolbar h2')?.textContent || 'Question Paper').trim();
-  // Clone the sheet and strip the "✎ Edit" buttons so they never end up in the exported document.
-  const cleanSheet = sheet.cloneNode(true);
-  cleanSheet.querySelectorAll('.edit-btn').forEach(btn => btn.remove());
-  const docHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">
-    <style>
-      body{ font-family:'Noto Sans Tamil','Segoe UI',Arial,sans-serif; font-size:12pt; color:#1c2230; }
-      .ph-title{ font-size:16pt; font-weight:700; text-align:center; margin-bottom:4px; }
-      .ph-sub{ font-size:12pt; text-align:center; margin-bottom:10px; }
-      .ph-meta{ display:flex; justify-content:space-between; font-weight:600; margin-bottom:14px; }
-      .part-head{ font-weight:700; font-size:13pt; margin-top:16px; }
-      .part-instr{ font-style:italic; margin-bottom:8px; }
-      ol.qlist{ padding-left:2.1em; }
-      ol.qlist > li{ margin-bottom:10px; }
-      .choice-q{ margin-bottom:14px; }
-      .qn-label{ font-weight:700; }
-      .or{ text-align:center; font-weight:700; margin:4px 0; }
-      .compulsory-tag{ font-weight:700; color:#b3261e; font-style:italic; }
-    </style>
-    </head><body>${cleanSheet.innerHTML}</body></html>`;
-  const converted = htmlDocx.asBlob(docHtml);
-  const safeName = titleText.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0,80) || 'question-paper';
-  const url = URL.createObjectURL(converted);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = safeName + '.docx';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(()=>URL.revokeObjectURL(url), 4000);
+
+  // Builds a genuine WordprocessingML document (real paragraphs and runs) rather
+  // than HTML wrapped in an altChunk, so mobile Word / Docs / WPS / Pages render it.
+  const xe = s => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'')
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const FONT = '<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Arial" w:cs="Nirmala UI"/>';
+  const run = (text, o={}) => {
+    if(text === '' || text == null) return '';
+    const sz = o.sz || 22;
+    const rpr = FONT + (o.b?'<w:b/><w:bCs/>':'') + (o.i?'<w:i/><w:iCs/>':'') +
+      (o.color?`<w:color w:val="${o.color}"/>`:'') + `<w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/>` +
+      '<w:lang w:val="en-IN" w:bidi="ta-IN"/>';
+    const parts = String(text).split('\n');
+    let inner = '';
+    parts.forEach((p,i)=>{
+      if(i>0) inner += '<w:br/>';
+      const segs = p.split('\t');
+      segs.forEach((sg,j)=>{
+        if(j>0) inner += '<w:tab/>';
+        if(sg) inner += `<w:t xml:space="preserve">${xe(sg)}</w:t>`;
+      });
+    });
+    return `<w:r><w:rPr>${rpr}</w:rPr>${inner}</w:r>`;
+  };
+  const para = (runs, o={}) => {
+    let ppr = '';
+    if(o.keepNext) ppr += '<w:keepNext/>';
+    if(o.tabs) ppr += '<w:tabs>' + o.tabs.map(t=>`<w:tab w:val="${t[0]}" w:pos="${t[1]}"/>`).join('') + '</w:tabs>';
+    ppr += `<w:spacing w:before="${o.before||0}" w:after="${o.after==null?80:o.after}"/>`;
+    if(o.left || o.hanging) ppr += `<w:ind w:left="${o.left||0}"${o.hanging?` w:hanging="${o.hanging}"`:''}/>`;
+    if(o.jc) ppr += `<w:jc w:val="${o.jc}"/>`;
+    return `<w:p><w:pPr>${ppr}</w:pPr>${runs}</w:p>`;
+  };
+  const txt = el => (el.textContent || '').replace(/[ \t]+/g,' ').trim();
+  const CONTENT_W = 10200; // twips between margins on A4 (11906 - 2*850)
+  let body = '';
+
+  // Question text with optional inline bold labels / compulsory tags.
+  const inlineRuns = (el, base={}) => {
+    let out = '';
+    el.childNodes.forEach(n=>{
+      if(n.nodeType === 3){ out += run(n.nodeValue.replace(/[ \t]+/g,' '), base); }
+      else if(n.nodeType === 1){
+        if(n.classList.contains('edit-btn')) return;
+        if(n.classList.contains('compulsory-tag')) out += run(txt(n), {...base, b:true, i:true, color:'B3261E'});
+        else if(n.classList.contains('qn-label')) out += run(txt(n)+' ', {...base, b:true});
+        else out += inlineRuns(n, base);
+      }
+    });
+    return out;
+  };
+
+  const optionParas = (optsEl, left) => {
+    const opts = [...optsEl.querySelectorAll('.opt-item')].map(txt);
+    if(!opts.length) return '';
+    const maxLen = Math.max(...opts.map(o=>o.length));
+    const w = CONTENT_W - left;
+    if(optsEl.classList.contains('stack') || maxLen > 40){
+      return opts.map(o=>para(run(o), {left, after:30})).join('');
+    }
+    if(maxLen <= 16 && opts.length === 4){
+      const q = Math.floor(w/4);
+      return para(opts.map((o,i)=>(i?'\t':'')+o).map(s=>run(s)).join(''),
+        {left, after:80, tabs:[1,2,3].map(k=>['left', left + q*k])});
+    }
+    let out = '';
+    for(let i=0;i<opts.length;i+=2){
+      const pair = opts.slice(i,i+2);
+      out += para(run(pair.join('\t')), {left, after:30, tabs:[['left', left + Math.floor(w/2)]]});
+    }
+    return out;
+  };
+
+  const LEFT = 480; // question indent
+  let autoNo = 0;
+  const handleChild = (el) => {
+    const c = el.classList;
+    if(c.contains('edit-btn')) return;
+    if(c.contains('ph-title')) body += para(run(txt(el),{b:true,sz:32}), {jc:'center', after:60});
+    else if(c.contains('ph-sub')) body += para(run(txt(el),{sz:24}), {jc:'center', after:60});
+    else if(c.contains('ph-meta')){
+      const spans = [...el.children].map(txt);
+      body += para(run(`${spans[0]||''}\t${spans[1]||''}\t${spans[2]||''}`,{b:true}),
+        {before:60, after:160, tabs:[['center',Math.floor(CONTENT_W/2)],['right',CONTENT_W]]});
+    }
+    else if(c.contains('pyq-badge')) body += para(run(txt(el),{i:true,sz:18,color:'555555'}), {jc:'center', after:120});
+    else if(c.contains('part-head')) body += para(run(txt(el),{b:true,sz:26}), {before:200, after:60, keepNext:true});
+    else if(c.contains('part-instr')) body += para(inlineRuns(el,{i:true}), {after:100, keepNext:true});
+    else if(c.contains('part') || c.contains('choice-q')) [...el.children].forEach(handleChild);
+    else if(el.tagName === 'OL'){
+      let n = 0;
+      [...el.children].forEach(li=>{
+        n++;
+        const num = parseInt(li.getAttribute('value'),10) || n;
+        n = num;
+        const stem = li.querySelector('.mcq-stem');
+        const opts = li.querySelector('.mcq-options');
+        const lead = run(num + '.\t', {b:true});
+        if(stem){
+          body += para(lead + run(txt(stem)), {left:LEFT, hanging:LEFT, after:40, keepNext:!!opts, tabs:[['left',LEFT]]});
+          if(opts) body += optionParas(opts, LEFT);
+        } else {
+          body += para(lead + inlineRuns(li), {left:LEFT, hanging:LEFT, after:100, tabs:[['left',LEFT]]});
+        }
+      });
+    }
+    else if(c.contains('qn-block')) body += para(inlineRuns(el), {left:LEFT, after:60});
+    else if(c.contains('or')) body += para(run(txt(el),{b:true}), {jc:'center', after:60});
+    else if(txt(el)) body += para(inlineRuns(el), {});
+  };
+  [...sheet.children].forEach(handleChild);
+
+  const NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${body}` +
+    `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="850" w:header="450" w:footer="450" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr>${FONT}<w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-IN" w:bidi="ta-IN"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="80" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style></w:styles>`;
+  const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`;
+  const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+  const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+
+  try{
+    const zip = new JSZip();
+    zip.file('[Content_Types].xml', ctXml);
+    zip.file('_rels/.rels', relsXml);
+    zip.file('word/document.xml', docXml);
+    zip.file('word/styles.xml', stylesXml);
+    zip.file('word/_rels/document.xml.rels', docRelsXml);
+    const blob = await zip.generateAsync({type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document', compression:'DEFLATE'});
+    const safeName = titleText.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0,80) || 'question-paper';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeName + '.docx';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(()=>URL.revokeObjectURL(url), 10000);
+  }catch(err){
+    alert('Could not create the Word file: ' + err.message);
+  }
 });
 document.getElementById('back-to-marks').addEventListener('click', ()=>{
   if(state.paperMode === 'pyq'){
